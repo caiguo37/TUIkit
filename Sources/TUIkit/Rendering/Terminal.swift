@@ -235,9 +235,13 @@ extension Terminal {
 
         guard bytesRead > 0 else { return [] }
 
-        // Not an escape sequence - return single byte
+        // Not an escape sequence. If this starts a UTF-8 scalar, read the
+        // continuation bytes as part of the same key event. IME commits for
+        // non-ASCII text (for example CJK input methods) arrive as multibyte
+        // UTF-8; returning only the first byte makes KeyEvent.parse fail to
+        // decode the character.
         guard buffer[0] == 0x1B else {
-            return [buffer[0]]
+            return readUTF8ScalarBytes(startingWith: buffer[0])
         }
 
         // Read the next byte to determine sequence type
@@ -275,6 +279,48 @@ extension Terminal {
             }
         }
         // Alt+key: ESC followed by single key - already have both bytes
+
+        return result
+    }
+
+    /// Reads the bytes for one UTF-8 scalar when `first` is a non-ASCII lead
+    /// byte. Falls back to the bytes collected so far if the sequence is
+    /// incomplete.
+    private func readUTF8ScalarBytes(startingWith first: UInt8) -> [UInt8] {
+        let expectedCount: Int
+        switch first {
+        case 0x00...0x7F:
+            return [first]
+        case 0xC2...0xDF:
+            expectedCount = 2
+        case 0xE0...0xEF:
+            expectedCount = 3
+        case 0xF0...0xF4:
+            expectedCount = 4
+        default:
+            return [first]
+        }
+
+        var result = [first]
+        var emptyReads = 0
+        let maxEmptyReads = 4
+
+        while result.count < expectedCount && emptyReads < maxEmptyReads {
+            var byte = [UInt8](repeating: 0, count: 1)
+            let bytesRead = read(STDIN_FILENO, &byte, 1)
+            guard bytesRead > 0 else {
+                // Raw terminal input is configured as non-blocking. Give the
+                // rest of this scalar a tiny window to arrive without spinning
+                // forever on EOF or malformed input.
+                emptyReads += 1
+                usleep(1_000)
+                continue
+            }
+
+            emptyReads = 0
+            guard byte[0] & 0xC0 == 0x80 else { break }
+            result.append(byte[0])
+        }
 
         return result
     }
